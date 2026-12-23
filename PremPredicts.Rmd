@@ -1,0 +1,241 @@
+---
+title: "Premier League model"
+output: html_document
+---
+
+```{r}
+# 1. Load Premier League (E0) and Championship (E1)
+load_division <- function(s, div) {
+  url <- sprintf("https://www.football-data.co.uk/mmz4281/%s/%s.csv", s, div)
+  dir.create("data", showWarnings = FALSE)
+  path <- file.path("data", paste0(div, "_", s, ".csv"))
+
+  if (!file.exists(path) || s == "2627") {
+    tmp <- tempfile()
+    ok <- tryCatch(download.file(url, tmp, mode = "wb") == 0,
+                   error = function(e) FALSE)
+    if (ok) {
+      file.copy(tmp, path, overwrite = TRUE)
+    } else if (!file.exists(path)) {
+      stop("Could not download ", url, " and there is no saved copy")
+    } else {
+      warning("Download failed, using saved copy of ", path)
+    }
+  }
+  d <- read.csv(path, stringsAsFactors = FALSE)
+
+  cols <- c("Date", "HomeTeam", "AwayTeam", "FTHG", "FTAG", "FTR",
+            "AvgH", "AvgD", "AvgA", "HST", "AST")
+  missing <- setdiff(cols, names(d))
+  if (length(missing) > 0) {
+    stop("Missing columns in ", url, ": ", paste(missing, collapse = ", "))
+  }
+
+  d <- d[d$HomeTeam != "" & !is.na(d$FTHG), cols]
+  names(d)[7:9] <- c("OddsH", "OddsD", "OddsA")
+  d$Date <- as.Date(d$Date, format = "%d/%m/%Y")
+  d$Season <- s
+  d$Tier <- ifelse(div == "E0", 1, 2)
+  d
+}
+
+seasons <- c("2122", "2223", "2324", "2425", "2526", "2627")
+grid <- expand.grid(s = seasons, div = c("E0", "E1"),
+                    stringsAsFactors = FALSE)
+matches <- do.call(rbind, mapply(load_division, grid$s, grid$div,
+                                 SIMPLIFY = FALSE))
+matches <- matches[!is.na(matches$OddsH) & !is.na(matches$OddsD) &
+                     !is.na(matches$OddsA), ]
+matches <- matches[order(matches$Date), ]
+
+# Market probabilities with the bookmaker margin removed
+inv_sum <- 1 / matches$OddsH + 1 / matches$OddsD + 1 / matches$OddsA
+matches$ImpH <- (1 / matches$OddsH) / inv_sum
+matches$ImpA <- (1 / matches$OddsA) / inv_sum
+
+
+team_log <- data.frame(
+  id = rep(seq_len(nrow(matches)), 2),
+  side = rep(c("H", "A"), each = nrow(matches)),
+  team = c(matches$HomeTeam, matches$AwayTeam),
+  date = rep(matches$Date, 2),
+  sot = c(matches$HST - matches$AST, matches$AST - matches$HST)
+)
+
+# Average shots-on-target difference (last 6 games) and days of rest
+team_state <- function(team, date) {
+  past <- team_log[team_log$team == team & team_log$date < date, ]
+  if (nrow(past) == 0) return(c(form = 0, rest = 7))
+  past <- past[order(past$date), ]
+  form <- mean(tail(past$sot, 6), na.rm = TRUE)
+  if (is.nan(form)) form <- 0
+  c(form = form, rest = min(as.numeric(date - max(past$date)), 14))
+}
+
+state <- t(mapply(team_state, team_log$team, team_log$date))
+h <- team_log$side == "H"
+matches$FormDiff <- state[h, "form"] - state[!h, "form"]
+matches$RestDiff <- state[h, "rest"] - state[!h, "rest"]
+
+# Step 3: flag Premier League teams that have just been promoted
+e0 <- matches[matches$Tier == 1, ]
+promoted <- list("2526" = c("Ipswich", "Hull", "Coventry"))
+for (k in 2:length(seasons)) {
+  now <- unique(c(e0$HomeTeam[e0$Season == seasons[k]],
+                  e0$AwayTeam[e0$Season == seasons[k]]))
+  before <- unique(e0$HomeTeam[e0$Season == seasons[k - 1]])
+  promoted[[seasons[k]]] <- setdiff(now, before)
+}
+is_up <- function(team, season, tier) {
+  as.numeric(tier == 1 & team %in% promoted[[season]])
+}
+matches$UpH <- mapply(is_up, matches$HomeTeam, matches$Season, matches$Tier)
+matches$UpA <- mapply(is_up, matches$AwayTeam, matches$Season, matches$Tier)
+
+# 2. Manager changes 
+manager_changes <- data.frame(
+  team = c("Man United", "Chelsea", "Liverpool", "West Ham", "Tottenham"),
+  change_date = as.Date(c("2024-11-11", "2024-06-03", "2024-06-01",
+                          "2025-01-09", "2025-06-01")),
+  stringsAsFactors = FALSE
+)
+
+# 3. Model
+fit_model <- function(data, as_of, half_life = 365, mgr_penalty = 0.4,
+                      extras = character(0)) {
+  w <- 0.5 ^ (as.numeric(as_of - data$Date) / half_life)
+
+  long <- data.frame(
+    goals        = c(data$FTHG, data$FTAG),
+    team         = c(data$HomeTeam, data$AwayTeam),
+    opponent     = c(data$AwayTeam, data$HomeTeam),
+    home         = rep(c(1, 0), each = nrow(data)),
+    tier         = rep(data$Tier, 2),
+    mkt_strength = c(data$ImpH - data$ImpA, data$ImpA - data$ImpH),
+    date         = rep(data$Date, 2),
+    newup        = c(data$UpH, data$UpA),   # promoted team attacking
+    oppup        = c(data$UpA, data$UpH),   # facing a promoted defence
+    form         = c(data$FormDiff, -data$FormDiff),
+    rest         = c(data$RestDiff, -data$RestDiff),
+    w            = c(w, w),
+    stringsAsFactors = FALSE
+  )
+
+  for (i in seq_len(nrow(manager_changes))) {
+    mc <- manager_changes[i, ]
+    if (mc$change_date <= as_of) {
+      idx <- long$team == mc$team & long$date < mc$change_date
+      long$w[idx] <- long$w[idx] * mgr_penalty
+    }
+  }
+
+  # League-average rows to steady teams with few matches
+  teams <- unique(long$team)
+  priors <- data.frame(
+    goals = weighted.mean(long$goals, long$w),
+    team = teams, opponent = teams, home = 0.5, tier = 1,
+    mkt_strength = 0, date = as_of, form = 0, rest = 0, newup = 0, oppup = 0, w = 3,
+    stringsAsFactors = FALSE
+  )
+  train_df <- rbind(long, priors)
+
+  f <- reformulate(c("home", "factor(tier)", "mkt_strength",
+                     "team", "opponent", extras), response = "goals")
+  glm(f, family = quasipoisson, data = train_df, weights = w)
+}
+
+# 4. Prediction 
+predict_match <- function(model, home, away, odds_h, odds_d, odds_a,
+                          form = 0, rest = 0, up_h = 0, up_a = 0,
+                          max_goals = 10) {
+  inv_s <- 1 / odds_h + 1 / odds_d + 1 / odds_a
+  diff <- (1 / odds_h - 1 / odds_a) / inv_s
+
+  xg <- predict(model, type = "response",
+                newdata = data.frame(
+                  team = c(home, away),
+                  opponent = c(away, home),
+                  home = c(1, 0),
+                  tier = c(1, 1),
+                  mkt_strength = c(diff, -diff),
+                  newup = c(up_h, up_a),
+                  oppup = c(up_a, up_h),
+                  form = c(form, -form),
+                  rest = c(rest, -rest)
+                ))
+
+  p <- outer(dpois(0:max_goals, xg[1]), dpois(0:max_goals, xg[2]))
+  p <- p / sum(p)
+  c(H = sum(p[lower.tri(p)]), D = sum(diag(p)), A = sum(p[upper.tri(p)]))
+}
+
+# Ranked probability score: lower is better
+rps <- function(p, result) {
+  actual <- as.numeric(c("H", "D", "A") == result)
+  sum((cumsum(p) - cumsum(actual))[1:2] ^ 2) / 2
+}
+
+# 5. Backtest
+half_life <- 730
+
+backtest <- function(season, extras, half_life = 365) {
+  test <- matches[matches$Season == season & matches$Tier == 1, ]
+  model_scores <- c()
+  market_scores <- c()
+  has_promoted <- c()
+
+  for (d in as.character(unique(test$Date))) {
+    day <- as.Date(d)
+    train <- matches[matches$Date < day, ]
+    model <- fit_model(train, day, half_life = half_life, extras = extras)
+    known <- unique(c(train$HomeTeam, train$AwayTeam))
+
+    todays <- test[test$Date == day, ]
+    for (i in seq_len(nrow(todays))) {
+      m <- todays[i, ]
+      if (!(m$HomeTeam %in% known && m$AwayTeam %in% known)) next
+      p <- predict_match(model, m$HomeTeam, m$AwayTeam,
+                         m$OddsH, m$OddsD, m$OddsA,
+                         form = m$FormDiff, rest = m$RestDiff,
+                         up_h = m$UpH, up_a = m$UpA)
+      odds <- c(m$OddsH, m$OddsD, m$OddsA)
+      market <- (1 / odds) / sum(1 / odds)
+      model_scores <- c(model_scores, rps(p, m$FTR))
+      market_scores <- c(market_scores, rps(market, m$FTR))
+      has_promoted <- c(has_promoted, m$UpH + m$UpA > 0)
+    }
+  }
+  list(model = model_scores, market = market_scores,
+       promoted = has_promoted)
+}
+
+# Compare with and without the promoted-team terms
+versions <- list(without = character(0), with = c("newup", "oppup"))
+for (v in names(versions)) {
+  runs <- lapply(c("2324", "2425"), backtest,
+                 extras = versions[[v]], half_life = half_life)
+  score <- unlist(lapply(runs, `[[`, "model"))
+  up <- unlist(lapply(runs, `[[`, "promoted"))
+  cat(v, "- promoted:", round(mean(score[up]), 5),
+      " others:", round(mean(score[!up]), 5),
+      " all:", round(mean(score), 5), "\n")
+}
+
+# 6. Upcoming match- adjust for each match
+fixture_date <- as.Date("2026-12-26")
+home <- "Hull"
+away <- "Liverpool"
+odds <- c(H = 5.5, D = 4.33333, A = 1.5)   
+
+if (!anyNA(odds)) {
+  state_diff <- team_state(home, fixture_date) - team_state(away, fixture_date)
+  final_model <- fit_model(matches, fixture_date, half_life = half_life,
+                           extras = c("newup", "oppup"))
+  print(round(predict_match(final_model, home, away,
+                            odds[["H"]], odds[["D"]], odds[["A"]],
+                            up_h = is_up(home, "2627", 1),
+                            up_a = is_up(away, "2627", 1)), 3))
+} else {
+  cat("Add the odds to get a prediction\n")
+}
+```
